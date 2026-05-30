@@ -133,3 +133,18 @@ class TinyKvFullCache(TinyKvCache):
             self.offset += S
             key, value = self.key_values
             return key, value, self.offset, mask
+
+    def rewind(self, n: int):
+        if self.key_values is None:
+            return
+
+        self.offset -= n
+
+        if self.offset == 0:
+            self.key_values = None
+            return
+
+        assert self.key_values is not None
+
+        key, value = self.key_values
+        self.key_values = (key[:, :, : self.offset, :], value[:, :, : self.offset, :])
