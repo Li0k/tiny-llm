@@ -100,6 +100,69 @@ class BatchingKvCache(TinyKvCache):
     def remove_request(self, id: int):
         self.kv_caches[id] = None
 
+    def update_and_fetch_paged(
+        self,
+        keys: mx.array,
+        values: mx.array,
+        mask_length: int | None = None,
+        mask: mx.array | str | None = None,
+    ) -> "PagedKvMetadata":
+        from .paged_kv_cache import PagedKvMetadata, TinyKvPagedCache
+
+        B, H, L, D = keys.shape
+
+        assert keys.shape == values.shape
+        assert B == self.max_active_requests
+        assert L <= self.max_seq_len
+
+        pool = None
+        context_lens = []
+        max_pages = 0
+
+        for b in range(B):
+            kv_cache = self.kv_caches[b]
+
+            if kv_cache is None:
+                context_lens.append(0)
+                continue
+
+            if not isinstance(kv_cache, TinyKvPagedCache):
+                raise ValueError(
+                    "All kv caches must be TinyKvPagedCache for paged update_and_fetch"
+                )
+
+            kv_cache.update_and_fetch_paged(
+                keys[b : b + 1], values[b : b + 1], mask_length, mask
+            )
+
+            if pool is None:
+                pool = kv_cache.pool
+            elif pool is not kv_cache.pool:
+                raise ValueError("Paged batch caches must share one page pool")
+
+            context_lens.append(kv_cache.offset)
+            max_pages = max(max_pages, kv_cache.num_pages)
+
+        assert pool is not None
+
+        rows = []
+        for kv_cache in self.kv_caches:
+            if kv_cache is None:
+                rows.append([-1] * max_pages)
+            else:
+                # Equivalent to kv_cache.block_table(max_pages=max_pages)[0].
+                # Build rows directly here so the batch shape stays explicit.
+                rows.append(kv_cache.page_ids + [-1] * (max_pages - kv_cache.num_pages))
+
+        return PagedKvMetadata(
+            key_pages=pool.key_pages,
+            value_pages=pool.value_pages,
+            block_table=mx.array(rows, dtype=mx.int32),
+            context_lens=mx.array(context_lens, dtype=mx.int32),
+            page_size=pool.page_size,
+            mask=mask,
+        )
+
 
 class TinyKvFullCache(TinyKvCache):
     def __init__(self):

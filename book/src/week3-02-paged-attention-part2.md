@@ -265,4 +265,45 @@ Update request admission, slot reuse, and request removal so that:
 
 After this chapter, the serving stack has the right structure for a real high-throughput runtime: paging is no longer just a storage trick, but part of the execution model itself.
 
+## Current Scaffold Gaps
+
+The current teaching scaffold intentionally leaves several pieces for readers to
+fill in. These gaps are useful learning checkpoints, but they should be made
+explicit so readers can distinguish unfinished starter code from conceptual
+design.
+
+Reader-facing implementation gaps:
+
+1. `TinyKvPagedCache` should expose paged runtime metadata through
+   `block_table()`, `context_lens()`, `paged_metadata()`, and
+   `update_and_fetch_paged()`.
+2. `BatchingKvCache` should add `update_and_fetch_paged()` so active requests
+   can be represented as one padded batch `block_table` and one
+   `context_lens` vector.
+3. `paged_attention()` should be added to `src/tiny_llm/attention.py`, with
+   bindings to the paged attention extension.
+4. `src/extensions/src/paged_attention.cpp` and
+   `src/extensions/src/paged_attention.metal` should implement the page-walking
+   attention kernel.
+5. `Qwen3ModelWeek3` should route its attention path through
+   `update_and_fetch_paged()` and `paged_attention()` instead of the Day 1
+   dense-gather compatibility path.
+6. Continuous batching should release pages for every layer cache when a
+   request finishes, and should use paged metadata during decode rather than
+   rebuilding dense K/V.
+
+Project-level follow-up work:
+
+1. Keep the dense-gather path available as a correctness oracle while the paged
+   kernel is being developed.
+2. Add focused tests that first validate `block_table` and `context_lens`
+   without requiring the Metal kernel, then separately validate the kernel
+   against dense attention.
+3. Document the expected shapes and dtypes of runtime metadata:
+   `block_table: int32[B, max_pages]` and `context_lens: int32[B]`.
+4. Clarify that `key_pages` and `value_pages` are physical page buffers, while
+   `block_table` is the logical-to-physical page mapping used by attention.
+5. Make request cleanup explicit: freeing a request means calling `release()` on
+   every layer cache owned by that request.
+
 {{#include copyright.md}}

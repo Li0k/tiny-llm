@@ -213,17 +213,35 @@ class TinyKvPagedCache(TinyKvCache):
         return dense_key, dense_value, self.offset, mask
 
     def block_table(self, max_pages: int | None = None) -> mx.array:
-        pass
+        if max_pages is None:
+            max_pages = len(self.page_ids)
+
+        assert max_pages >= self.num_pages, (
+            "max_pages must be greater than or equal to the number of pages in cache"
+        )
+
+        page_ids = self.page_ids + [-1] * (max_pages - len(self.page_ids))
+        return mx.array([page_ids], dtype=mx.int32)
 
     def context_lens(self) -> mx.array:
-        pass
+        return mx.array([self.offset], dtype=mx.int32)
 
     def paged_metadata(
         self,
         max_pages: int | None = None,
         mask: mx.array | str | None = None,
     ) -> PagedKvMetadata:
-        pass
+        assert self.pool.key_pages is not None
+        assert self.pool.value_pages is not None
+
+        return PagedKvMetadata(
+            key_pages=self.pool.key_pages,
+            value_pages=self.pool.value_pages,
+            block_table=self.block_table(max_pages=max_pages),
+            context_lens=self.context_lens(),
+            page_size=self.page_size,
+            mask=mask,
+        )
 
     def update_and_fetch_paged(
         self,
@@ -232,7 +250,11 @@ class TinyKvPagedCache(TinyKvCache):
         mask_length: int | None = None,
         mask: mx.array | str | None = None,
     ) -> PagedKvMetadata:
-        pass
+        assert key.shape == value.shape
+
+        self._append_chunk(key, value)
+
+        return self.paged_metadata(mask=mask)
 
     def rewind(self, n: int):
         assert 0 <= n <= self.offset, "Cannot rewind more than the current offset"
