@@ -60,4 +60,13 @@ NB_MODULE(_ext, m) {
 
         Computes ``softmax(query @ key.T * scale + mask) @ value``.
     )");
+
+    m.def("paged_attention", &tiny_llm_ext::paged_attention, "query"_a, "key_pages"_a, "value_pages"_a, "block_table"_a,
+          "context_lens"_a, "scale"_a = 1.0, "is_causal"_a = false, nb::kw_only(), "num_kv_heads"_a, "num_heads"_a,
+          "stream"_a = nb::none(),
+          R"(
+        Paged attention layer.
+
+        Computes attention over K/V pages using ``block_table`` and ``context_lens``.
+    )");
 }
