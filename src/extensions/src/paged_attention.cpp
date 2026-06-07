@@ -9,6 +9,11 @@
 #include "mlx/utils.h"
 #include "tiny_llm_ext.h"
 
+#ifdef _METAL_
+#include "mlx/backend/metal/device.h"
+#include "mlx/backend/metal/utils.h"
+#endif
+
 namespace tiny_llm_ext {
 
 mx::array paged_attention(const mx::array &q, const mx::array &key_pages, const mx::array &value_pages,
@@ -274,8 +279,83 @@ void PagedAttention::eval_cpu(const std::vector<mx::array> &inputs, std::vector<
     });
 }
 
+#ifdef _METAL_
 void PagedAttention::eval_gpu(const std::vector<mx::array> &inputs, std::vector<mx::array> &outputs) {
-    throw std::runtime_error("paged_attention: GPU implementation is not implemented yet");
+    const auto &q = inputs[0];
+    const auto &key_pages = inputs[1];
+    const auto &value_pages = inputs[2];
+    const auto &block_table = inputs[3];
+    const auto &context_lens = inputs[4];
+    auto &out = outputs[0];
+
+    if (out.dtype() != mx::float32) {
+        throw std::runtime_error("paged_attention: output dtype must be float32");
+    }
+    if (!q.flags().row_contiguous || !key_pages.flags().row_contiguous || !value_pages.flags().row_contiguous ||
+        !block_table.flags().row_contiguous || !context_lens.flags().row_contiguous) {
+        throw std::runtime_error("paged_attention: all inputs must be contiguous");
+    }
+
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+
+    auto &s = stream();
+    auto &d = mx::metal::device(s.device);
+    auto library = d.get_library("tiny_llm_ext");
+    auto kernel = d.get_kernel("paged_attention_f32", library);
+
+    auto &compute_encoder = d.get_command_encoder(s.index);
+    compute_encoder.set_compute_pipeline_state(kernel);
+    compute_encoder.set_input_array(q, 0);
+    compute_encoder.set_input_array(key_pages, 1);
+    compute_encoder.set_input_array(value_pages, 2);
+    compute_encoder.set_input_array(block_table, 3);
+    compute_encoder.set_input_array(context_lens, 4);
+    compute_encoder.set_output_array(out, 5);
+
+    const int N = q.shape()[0];
+    const int L = q.shape()[1];
+    const int D = q.shape()[2];
+    const int page_size = key_pages.shape()[2];
+    const int max_pages = block_table.shape()[1];
+    compute_encoder.set_bytes(N, 6);
+    compute_encoder.set_bytes(L, 7);
+    compute_encoder.set_bytes(D, 8);
+    compute_encoder.set_bytes(page_size, 9);
+    compute_encoder.set_bytes(max_pages, 10);
+    compute_encoder.set_bytes(static_cast<int>(is_causal_), 11);
+    compute_encoder.set_bytes(num_kv_heads_, 12);
+    compute_encoder.set_bytes(num_heads_, 13);
+    compute_encoder.set_bytes(scale_, 14);
+
+    size_t tgp_size = kernel->maxTotalThreadsPerThreadgroup();
+    size_t simd_width = kernel->threadExecutionWidth();
+
+    const int Br = 32;
+    const int Bc = 32;
+    if (simd_width * Br > tgp_size) {
+        throw std::runtime_error("paged_attention: simd_width * Br must fit in the threadgroup");
+    }
+    if (Bc > simd_width) {
+        throw std::runtime_error("paged_attention: Bc must be less than or equal to simd_width");
+    }
+    if (D > 128) {
+        throw std::runtime_error("paged_attention: head dimension must be less than or equal to 128");
+    }
+
+    const int Tr = (L + Br - 1) / Br;
+    const int Tc = (max_pages * page_size + Bc - 1) / Bc;
+
+    compute_encoder.set_bytes(Br, 15);
+    compute_encoder.set_bytes(Bc, 16);
+    compute_encoder.set_bytes(Tr, 17);
+    compute_encoder.set_bytes(Tc, 18);
+
+    compute_encoder.dispatch_threadgroups(MTL::Size(N, Tr, 1), MTL::Size(Br, simd_width, 1));
 }
+#else
+void PagedAttention::eval_gpu(const std::vector<mx::array> &inputs, std::vector<mx::array> &outputs) {
+    throw std::runtime_error("PagedAttention has no GPU implementation.");
+}
+#endif
 
 }  // namespace tiny_llm_ext

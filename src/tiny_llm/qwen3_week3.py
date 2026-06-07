@@ -2,12 +2,187 @@ from typing import Any
 
 import mlx.core as mx
 
+from .attention import paged_attention
+from .basics import silu
 from .embedding import Embedding
 from .kv_cache import TinyKvCache
 from .layer_norm import RMSNorm
 from .paged_kv_cache import TinyKvPagedCache, TinyKvPagedPool
+from .positional_encoding import RoPE
 from .quantize import QuantizedWeights, dequantize_linear, quantized_linear
-from .qwen3_week2 import Qwen3TransformerBlock
+
+
+class Qwen3MultiHeadAttention:
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        wq: QuantizedWeights,
+        wk: QuantizedWeights,
+        wv: QuantizedWeights,
+        wo: QuantizedWeights,
+        q_norm: mx.array,
+        k_norm: mx.array,
+        max_seq_len: int = 32768,
+        theta: int = 1000000,
+        rms_norm_eps: float = 1e-5,
+    ):
+        self.hidden_size = hidden_size
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        assert hidden_size % num_heads == 0, (
+            f"hidden_size {hidden_size} must be divisible by num_heads {num_heads}"
+        )
+        assert num_heads % num_kv_heads == 0, (
+            f"num_heads {num_heads} must be divisible by num_kv_heads {num_kv_heads}"
+        )
+        self.head_dim = head_dim
+        self.scale = mx.rsqrt(self.head_dim)
+        self.wq = wq
+        self.wk = wk
+        self.wv = wv
+        self.wo = wo
+        self.rope = RoPE(self.head_dim, max_seq_len, theta)
+        self.q_norm = RMSNorm(self.head_dim, q_norm, eps=rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, k_norm, eps=rms_norm_eps)
+
+    def __call__(
+        self,
+        x: mx.array,
+        offsets: int | list[int] | mx.array,
+        cache: TinyKvCache,
+        mask: mx.array | str | None = None,
+    ) -> mx.array:
+        B, L, _ = x.shape
+        projection_q = quantized_linear(x, self.wq).reshape(
+            B, L, self.num_heads, self.head_dim
+        )
+        projection_k = quantized_linear(x, self.wk).reshape(
+            B, L, self.num_kv_heads, self.head_dim
+        )
+        projection_q = self.q_norm(projection_q)
+        projection_k = self.k_norm(projection_k)
+        projection_v = quantized_linear(x, self.wv).reshape(
+            B, L, self.num_kv_heads, self.head_dim
+        )
+
+        if isinstance(offsets, int):
+            offset_slice = [slice(int(offsets), int(offsets + L))]
+        elif isinstance(offsets, mx.array):
+            offset_slice = [slice(int(i), int(i + L)) for i in offsets.tolist()]
+        else:
+            offset_slice = [slice(int(i), int(i + L)) for i in offsets]
+
+        projection_q = self.rope(projection_q, offset=offset_slice)
+        projection_k = self.rope(projection_k, offset=offset_slice)
+        projection_q = projection_q.transpose(0, 2, 1, 3)
+        projection_k = projection_k.transpose(0, 2, 1, 3)
+        projection_v = projection_v.transpose(0, 2, 1, 3)
+
+        # Week 3 changes the cache contract: instead of returning dense K/V,
+        # the cache appends this chunk into pages and returns the page-table
+        # metadata needed by paged_attention().
+        metadata = cache.update_and_fetch_paged(
+            projection_k.astype(mx.float32),
+            projection_v.astype(mx.float32),
+            mask_length=L,
+            mask=mask,
+        )
+        # paged_attention reads K/V from physical page buffers using:
+        # block_table[batch, key_pos // page_size] -> physical page id.
+        x = paged_attention(
+            projection_q.astype(mx.float32),
+            metadata.key_pages,
+            metadata.value_pages,
+            metadata.block_table,
+            metadata.context_lens,
+            metadata.page_size,
+            scale=self.scale,
+            mask=metadata.mask,
+        ).astype(x.dtype)
+        x = x.transpose(0, 2, 1, 3).reshape(B, L, self.num_heads * self.head_dim)
+        return quantized_linear(x, self.wo)
+
+
+class Qwen3MLP:
+    def __init__(
+        self,
+        dim: int,
+        hidden_dim: int,
+        w_gate: QuantizedWeights,
+        w_up: QuantizedWeights,
+        w_down: QuantizedWeights,
+    ):
+        self.dim = dim
+        self.hidden_dim = hidden_dim
+        self.w_gate = w_gate
+        self.w_up = w_up
+        self.w_down = w_down
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return quantized_linear(
+            silu(quantized_linear(x, self.w_gate)) * quantized_linear(x, self.w_up),
+            self.w_down,
+        )
+
+
+class Qwen3TransformerBlock:
+    def __init__(
+        self,
+        num_attention_heads: int,
+        num_kv_heads: int,
+        hidden_size: int,
+        head_dim: int,
+        intermediate_size: int,
+        rms_norm_eps: float,
+        wq: QuantizedWeights,
+        wk: QuantizedWeights,
+        wv: QuantizedWeights,
+        wo: QuantizedWeights,
+        q_norm: mx.array,
+        k_norm: mx.array,
+        w_gate: QuantizedWeights,
+        w_up: QuantizedWeights,
+        w_down: QuantizedWeights,
+        w_input_layernorm: mx.array,
+        w_post_attention_layernorm: mx.array,
+        max_seq_len: int = 32768,
+        theta: int = 1000000,
+    ):
+        self.mlp = Qwen3MLP(hidden_size, intermediate_size, w_gate, w_up, w_down)
+        self.input_layernorm = RMSNorm(hidden_size, w_input_layernorm, eps=rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(
+            hidden_size, w_post_attention_layernorm, eps=rms_norm_eps
+        )
+        self.self_attn = Qwen3MultiHeadAttention(
+            num_heads=num_attention_heads,
+            hidden_size=hidden_size,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            wq=wq,
+            wk=wk,
+            wv=wv,
+            wo=wo,
+            q_norm=q_norm,
+            k_norm=k_norm,
+            max_seq_len=max_seq_len,
+            theta=theta,
+            rms_norm_eps=rms_norm_eps,
+        )
+
+    def __call__(
+        self,
+        x: mx.array,
+        offset: int | list[int] | mx.array,
+        cache: TinyKvCache,
+        mask: mx.array | str | None = None,
+    ) -> mx.array:
+        r = self.self_attn(self.input_layernorm(x), offset, cache, mask)
+        h = x + r
+        r = self.mlp(self.post_attention_layernorm(h))
+        return h + r
 
 
 class Qwen3ModelWeek3:
@@ -52,7 +227,6 @@ class Qwen3ModelWeek3:
                 w_post_attention_layernorm=layer.post_attention_layernorm.weight,
                 max_seq_len=mlx_model.args.max_position_embeddings,
                 theta=mlx_model.args.rope_theta,
-                use_flash_attention=False,
             )
             self.layers_inner.append(block)
 
@@ -68,6 +242,8 @@ class Qwen3ModelWeek3:
             self.w_lm_head = None
 
     def create_kv_cache(self) -> list[TinyKvCache]:
+        # One request owns one paged cache per layer. They share the model-level
+        # physical page pool, but each layer keeps its own logical page table.
         return [TinyKvPagedCache(self.page_pool) for _ in range(self.num_hidden_layers)]
 
     def __call__(

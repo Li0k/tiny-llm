@@ -8,6 +8,9 @@ from .kv_cache import TinyKvCache
 
 @dataclass
 class PagedKvMetadata:
+    # Runtime metadata consumed by paged_attention().
+    # key_pages/value_pages are physical page buffers, while block_table maps
+    # each request's logical page index to a physical page id.
     key_pages: mx.array
     value_pages: mx.array
     block_table: mx.array
@@ -237,6 +240,8 @@ class TinyKvPagedCache(TinyKvCache):
         return PagedKvMetadata(
             key_pages=self.pool.key_pages,
             value_pages=self.pool.value_pages,
+            # Single-request block_table shape is [1, max_pages].
+            # It is a lookup table, not an attention score/mask matrix.
             block_table=self.block_table(max_pages=max_pages),
             context_lens=self.context_lens(),
             page_size=self.page_size,

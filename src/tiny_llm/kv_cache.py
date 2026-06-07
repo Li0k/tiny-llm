@@ -150,13 +150,15 @@ class BatchingKvCache(TinyKvCache):
             if kv_cache is None:
                 rows.append([-1] * max_pages)
             else:
-                # Equivalent to kv_cache.block_table(max_pages=max_pages)[0].
-                # Build rows directly here so the batch shape stays explicit.
+                # Each row is one request slot's logical-page table.
+                # Padding to [B, max_pages] keeps the kernel lookup simple:
+                # page_id = block_table[batch, key_pos // page_size].
                 rows.append(kv_cache.page_ids + [-1] * (max_pages - kv_cache.num_pages))
 
         return PagedKvMetadata(
             key_pages=pool.key_pages,
             value_pages=pool.value_pages,
+            # block_table is a lookup table, not a matrix multiplication input.
             block_table=mx.array(rows, dtype=mx.int32),
             context_lens=mx.array(context_lens, dtype=mx.int32),
             page_size=pool.page_size,
